@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>GPS Acceleration Meter</title>
+<style>
+  body {
+    background: #000;
+    color: #0f0;
+    font-family: "Courier New", monospace;
+    text-align: center;
+    margin: 0;
+    padding: 20px;
+  }
+  .meter {
+    font-size: 64px;
+    margin: 20px 0;
+  }
+  .label {
+    font-size: 16px;
+    color: #aaa;
+  }
+  input, button, select {
+    font-size: 16px;
+    padding: 10px;
+    margin: 5px;
+  }
+  .panel {
+    border: 2px solid #0f0;
+    border-radius: 10px;
+    padding: 15px;
+    margin-top: 15px;
+  }
+  .controls { margin-top: 10px; }
+  #result { font-size: 18px; color: #0f0; }
+  .small { font-size: 13px; color: #888; }
+</style>
+</head>
+<body>
+
+<h2>GPS デジタルメーター</h2>
+
+<div class="panel">
+  <div class="label">SPEED (km/h)</div>
+  <div class="meter"><span id="speed">0.0</span></div>
+  <div class="label">raw speed (m/s): <span id="speed-ms">0.00</span></div>
+</div>
+
+<div class="panel">
+  <div class="label">ACCELERATION (G)</div>
+  <div class="meter"><span id="g">0.00</span></div>
+  <div class="small">smoothed</div>
+</div>
+
+<div class="panel">
+  <div class="label">目標速度 (km/h)</div>
+  <input type="number" id="target" value="60" min="1" />
+  <div class="small">計測開始閾値 (km/h): <input type="number" id="start-threshold" value="1" min="0" style="width:70px" /></div>
+</div>
+
+<div class="panel">
+  <div class="label">計測結果</div>
+  <div id="result">---</div>
+</div>
+
+<div class="controls">
+  <button id="startBtn">START</button>
+  <button id="stopBtn" disabled>STOP</button>
+  <button id="resetBtn">RESET</button>
+</div>
+
+<script>
+/*
+ Improved GPS Acceleration Meter
+ - Uses pos.coords.speed (m/s) when available
+ - Falls back to haversine distance/time to compute speed if speed is null
+ - Uses pos.timestamp (ms) consistently for dt
+ - Keeps lastSpeed in m/s
+ - Computes acceleration (m/s^2) => G
+ - Applies a low-pass filter to G to reduce jitter
+ - Start/Stop/Reset controls and permission handling
+*/
+
+let watchId = null;
+let lastPos = null;         // {lat, lon, time(ms), speed_m_s}
+let startTime = null;       // ms (pos.timestamp)
+let measuring = false;
+let finished = false;
+let gSmoothed = 0;
+const alpha = 0.35; // smoothing factor for G (0..1) lower => smoother
+
+const startBtn = document.getElementById('startBtn');
+const stopBtn = document.getElementById('stopBtn');
+const resetBtn = document.getElementById('resetBtn');
+
+startBtn.addEventListener('click', start);
+stopBtn.addEventListener('click', stop);
+resetBtn.addEventListener('click', resetAll);
+
+function resetAll() {
+  lastPos = null;
+  startTime = null;
+  measuring = false;
+  finished = false;
+  gSmoothed = 0;
+  document.getElementById('speed').innerText = '0.0';
+  document.getElementById('speed-ms').innerText = '0.00';
+  document.getElementById('g').innerText = '0.00';
+  document.getElementById('result').innerText = '---';
+}
+
+async function start() {
+  if (!navigator.geolocation) {
+    alert('Geolocation API がサポートされていません。');
+    return;
+  }
+
+  // Optional: check permission state to give better messages
+  if (navigator.permissions && navigator.permissions.query) {
+    try {
+      const p = await navigator.permissions.query({ name: 'geolocation' });
+      if (p.state === 'denied') {
+        alert('位置情報の許可が拒否されています。ブラウザ設定で許可してください。');
+        return;
+      }
+    } catch (e) {
+      // ignore - permissions API may not be available
+    }
+  }
+
+  resetAll();
+  startBtn.disabled = true;
+  stopBtn.disabled = false;
+
+  // reasonable options: high accuracy, but allow some caching for efficiency
+  const options = { enableHighAccuracy: true, maximumAge: 1000, timeout: 10000 };
+
+  watchId = navigator.geolocation.watchPosition(
+    onPos,
+    err => {
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      alert('GPS エラー: ' + (err.message || err.code));
+    },
+    options
+  );
+}
+
+function stop() {
+  if (watchId !== null) {
+    navigator.geolocation.clearWatch(watchId);
+    watchId = null;
+  }
+  startBtn.disabled = false;
+  stopBtn.disabled = true;
+}
+
+function onPos(pos) {
+  // pos.timestamp is ms since epoch
+  const t = pos.timestamp || Date.now();
+
+  // get speed in m/s: prefer pos.coords.speed (may be null), fallback to computed
+  let speedMS = (typeof pos.coords.speed === 'number' && !isNaN(pos.coords.speed))
+    ? pos.coords.speed
+    : null;
+
+  if (speedMS === null && lastPos) {
+    // compute distance/time fallback
+    const dt = (t - lastPos.time) / 1000; // seconds
+    if (dt > 0) {
+      const d = haversineMeters(lastPos.lat, lastPos.lon, pos.coords.latitude, pos.coords.longitude);
+      speedMS = d / dt;
+    } else {
+      speedMS = 0;
+    }
+  }
+
+  if (speedMS === null) {
+    // still couldn't determine speed
+    return;
+  }
+
+  // display
+  const speedKmh = speedMS * 3.6;
+  document.getElementById('speed').innerText = speedKmh.toFixed(1);
+  document.getElementById('speed-ms').innerText = speedMS.toFixed(2);
+
+  // acceleration (m/s^2) using lastSpeed if available
+  if (lastPos && typeof lastPos.speed_m_s === 'number') {
+    const dt = (t - lastPos.time) / 1000; // seconds
+    if (dt > 0.01) {
+      const dv = speedMS - lastPos.speed_m_s;
+      const accel = dv / dt; // m/s^2
+      let g = accel / 9.80665;
+      // clamp extreme values that may come from bad GPS spikes
+      if (!isFinite(g) || Math.abs(g) > 50) g = 0;
+
+      // smooth G (low-pass)
+      gSmoothed = alpha * g + (1 - alpha) * gSmoothed;
+      document.getElementById('g').innerText = gSmoothed.toFixed(2);
+    }
+  }
+
+  // timing: start measurement when speed exceeds start-threshold
+  const target = Number(document.getElementById('target').value) || 60;
+  const startThreshold = Number(document.getElementById('start-threshold').value) || 1;
+
+  if (speedKmh > startThreshold && !measuring) {
+    startTime = t;
+    measuring = true;
+    finished = false;
+  }
+
+  if (measuring && !finished && speedKmh >= target) {
+    const timeSec = (t - startTime) / 1000;
+    document.getElementById('result').innerText = `0–${target} km/h : ${timeSec.toFixed(2)} 秒`;
+    finished = true;
+  }
+
+  // update lastPos
+  lastPos = {
+    lat: pos.coords.latitude,
+    lon: pos.coords.longitude,
+    time: t,
+    speed_m_s: speedMS
+  };
+}
+
+// haversine formula (meters)
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const toRad = x => x * Math.PI / 180;
+  const R = 6371000; // m
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat/2)**2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon/2)**2;
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
+</script>
+</body>
+</html>
